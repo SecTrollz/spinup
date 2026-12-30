@@ -4,16 +4,16 @@ Spinup is an Android launcher and run broker for starting temporary workloads un
 
 The Android app provides the home-screen experience and coordinates runs. It is **not** the security authority. In the planned module-isolated profile, a separate secure coprocessor verifies authorization, enforces command policy, executes the workload, and authenticates results. The phone is treated as an untrusted transport and UI host.
 
-EAW defines two profiles:
+Spinup defines two profiles:
 
 - **Linux baseline:** Rootless Podman with restrictive container settings. It reduces exposure to ordinary host processes but **does not protect a workload from a compromised phone or host**.
 - **Module-isolated:** A planned profile for a separate SIM-form-factor secure coprocessor. It is intended to keep authorization and execution outside the phone’s trust boundary.
 
-> **Status:** This repository describes an architecture and implementation plan. Module-isolated execution is **not implemented**. A prototype or simulator is not evidence of hardware isolation. Do not claim host-compromise resistance until the coprocessor, firmware, independent approval path, and end-to-end verification have been implemented and independently reviewed.
+> **Status:** The Linux baseline, the protocol, a protocol simulator and the Android launcher prototype are implemented (see [Build and use](#build-and-use)). Module-isolated execution is **not implemented**. A prototype or simulator is not evidence of hardware isolation. Do not claim host-compromise resistance until the coprocessor, firmware, independent approval path, and end-to-end verification have been implemented and independently reviewed.
 
-## What EAW is
+## What Spinup is
 
-EAW combines two Android app roles:
+Spinup combines two Android app roles:
 
 1. **Launcher:** A focused home-screen experience for selecting workloads, choosing a profile, reviewing run status, and viewing results.
 2. **Broker:** Coordinates run setup, relays requests and responses, manages lifecycle, and verifies module-authenticated results.
@@ -37,14 +37,14 @@ The broker does not decide whether a command is authorized. In module mode, that
 - An Android app or background service is not a trusted execution environment.
 - Android UI confirmation alone is not a trusted approval path when the phone may be compromised.
 - The module-isolated profile does not claim protection against flaws in the coprocessor, firmware, secure boot, approval mechanism, or protocol.
-- EAW does not silently fall back to a weaker profile when a requested profile is unavailable.
+- Spinup does not silently fall back to a weaker profile when a requested profile is unavailable.
 
 ## Architecture
 
 ```text
                          Untrusted phone boundary
 ┌────────────────────────────────────────────────────────────────┐
-│ Android EAW app                                                 │
+│ Android Spinup app                                                 │
 │                                                                │
 │  Home-screen launcher ── Run broker ── Transport ── Status UI  │
 │          │                    │                         │       │
@@ -78,7 +78,7 @@ The app provides a user-facing entry point for workloads and runs. Its responsib
 - Track run state and show authenticated results only after verification.
 - Report failures clearly, including when a result cannot be verified.
 
-The app must not claim that a workload is secure merely because it was started from the EAW launcher.
+The app must not claim that a workload is secure merely because it was started from the Spinup launcher.
 
 ### Linux baseline
 
@@ -178,7 +178,7 @@ Do not use broad cleanup operations that may affect unrelated runs or user data.
 The Linux baseline’s intended command shape is:
 
 ```text
-eaw run --profile [linux|module] --image IMAGE@sha256:DIGEST -- COMMAND [ARG...]
+spinup run --profile [linux|module] --image IMAGE@sha256:DIGEST -- COMMAND [ARG...]
 ```
 
 The Android app may expose equivalent controls in its UI. Whether the CLI is shipped as a separate Linux tool or integrated with the Android broker is an implementation decision; the security properties must remain the same.
@@ -194,7 +194,7 @@ The interface should:
 
 ## Network and transport
 
-EAW does not open network listeners. Offline operation must not depend on a remote signing service.
+Spinup does not open network listeners. Offline operation must not depend on a remote signing service.
 
 The phone-to-module transport is not trusted. Every message received by the module must be validated as untrusted input. In module mode, transport is only a delivery mechanism; it must not become an authorization authority.
 
@@ -218,7 +218,7 @@ These are design goals and assumptions, not claims that the planned profile alre
 
 ## Failure behavior
 
-EAW must fail closed when:
+Spinup must fail closed when:
 
 - Configuration is missing, invalid, or inconsistent.
 - A container image is not pinned to an immutable digest.
@@ -230,18 +230,45 @@ EAW must fail closed when:
 
 A failure must not skip authorization, accept an unverifiable result, broaden cleanup, or silently switch profiles.
 
+## Build and use
+
+The CLI is Rust and the app is plain Java built with the SDK tools. `rustc` and `cargo` collect no telemetry, and Gradle is not used.
+
+```sh
+cargo build --release          # target/release/spinup
+cargo test
+sh android/build.sh            # android/build/spinup.apk (debug-signed)
+```
+
+```sh
+spinup run --profile linux --image IMAGE@sha256:DIGEST -- COMMAND [ARG...]
+spinup run --profile linux --image IMAGE@sha256:DIGEST --config FILE --workload ID -- COMMAND [ARG...]
+spinup cleanup [--run ID]      # remove what abandoned runs left behind
+spinup simulate -- COMMAND     # protocol simulator: executes nothing
+```
+
+- Run as a normal user. Images are never pulled during a run; `podman pull` them first.
+- The command replaces the image's entrypoint.
+- Without `--config`, the command you type is the whole policy.
+- The per-run key in the Linux profile is held in the CLI's memory. It exercises the same checks as the protocol, but the same host creates and verifies it, so it is **not** independent authorization.
+- Exit status is the command's own; `125` means Spinup refused or failed.
+
+The Android app lists sample workloads from `android/assets/workloads.conf`. Only the simulator runs on the phone; the Linux and module profiles fail with no fallback. It requests no permissions, and its **Apps** button opens your other apps so it can be used as the home screen.
+
 ## Repository layout
 
 ```text
-cmd/eaw/              Linux CLI entry point and command handling
-android/              Android launcher, broker UI, and app integration
-internal/auth/        Protocol encoding, verification, and key interfaces
-internal/container/   Rootless Podman setup and execution
-internal/ipc/         Local IPC and transport abstractions
-internal/run/         Run lifecycle, identity, and cleanup
-internal/config/      Configuration parsing and validation
-adapter/              Execution adapter interfaces and requirements
-module/               Coprocessor requirements, protocol, and threat model
+src/main.rs        Linux CLI entry point and command handling
+src/auth.rs        Protocol encoding, verification, and keys
+src/container.rs   Rootless Podman setup and execution
+src/ipc.rs         Transport abstraction
+src/run.rs         Run lifecycle, identity, and cleanup records
+src/config.rs      Policy file parsing and validation
+src/sim.rs         Module protocol simulator (not a security boundary)
+android/           Android launcher, broker UI, and tests
+tests/             Protocol, hostile transport, and cleanup tests
+adapter/           Execution adapter requirements
+module/            Coprocessor requirements, protocol, and threat model
 ```
 
 Keep module requirements separate from unimplemented hardware integration. A simulator can support development, but must be clearly identified as a simulator and must not be treated as a security boundary.
