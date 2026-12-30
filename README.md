@@ -1,104 +1,125 @@
-# Spinup: Ephemeral Authorized Workload
+# Spinup — Ephemeral Authorized Workload
 
-A Linux-first launcher for starting a temporary, isolated container and allowing a single launcher instance to authorize commands sent to its workload. Each run gets a new cryptographic identity. The workload receives the public verification key; the launcher retains the private signing key.
+Spinup is an Android launcher and run broker for starting temporary workloads under explicit authorization.
 
-> **Security boundary:** This design aims to restrict access by other ordinary processes. It does not protect against host root, a compromised kernel or container runtime, or malware running with the launcher’s host-user privileges. Do not treat the container as a security boundary against a hostile host.
+The Android app provides the home-screen experience and coordinates runs. It is **not** the security authority. In the planned module-isolated profile, a separate secure coprocessor verifies authorization, enforces command policy, executes the workload, and authenticates results. The phone is treated as an untrusted transport and UI host.
 
-## Goals
+EAW defines two profiles:
 
-- Start one temporary workload in a rootless container.
-- Give each run a fresh identity; credentials from one run must not authorize another.
-- Expose no network listener.
-- Accept workload commands only through a private Unix-domain socket and a verified, non-replayed authorization request.
-- Keep the launcher’s private key out of the container, its environment, command-line arguments, mounts, and logs.
-- Clean up only resources created by the current run, including after errors and termination signals.
+- **Linux baseline:** Rootless Podman with restrictive container settings. It reduces exposure to ordinary host processes but **does not protect a workload from a compromised phone or host**.
+- **Module-isolated:** A planned profile for a separate SIM-form-factor secure coprocessor. It is intended to keep authorization and execution outside the phone’s trust boundary.
+
+> **Status:** This repository describes an architecture and implementation plan. Module-isolated execution is **not implemented**. A prototype or simulator is not evidence of hardware isolation. Do not claim host-compromise resistance until the coprocessor, firmware, independent approval path, and end-to-end verification have been implemented and independently reviewed.
+
+## What EAW is
+
+EAW combines two Android app roles:
+
+1. **Launcher:** A focused home-screen experience for selecting workloads, choosing a profile, reviewing run status, and viewing results.
+2. **Broker:** Coordinates run setup, relays requests and responses, manages lifecycle, and verifies module-authenticated results.
+
+The broker does not decide whether a command is authorized. In module mode, that decision belongs to the coprocessor.
+
+## Security goals
+
+- Give each run a unique identity and fresh cryptographic credentials.
+- Require authenticated, non-replayed authorization for each workload command.
+- Keep private signing keys out of workloads, environment variables, CLI arguments, mounts, and logs.
+- Support offline operation without remote signing services.
+- Avoid network listeners.
+- Scope cleanup to the current run and make it idempotent.
+- Fail closed on invalid configuration, failed authentication, missing hardware, or unverifiable results.
+- Clearly distinguish host-dependent container isolation from module-enforced isolation.
 
 ## Non-goals
 
-- Defending against a privileged host administrator, kernel compromise, or a compromised container runtime.
-- Preventing a compromised launcher or workload from abusing its own permissions.
-- Making arbitrary programs securely controllable without an IPC adapter. A workload must provide an adapter or compatible command interface.
-- Claiming that a key stored in ordinary process memory is inaccessible to every other process under the same host account.
+- The Linux baseline does not defend against a compromised phone, host administrator, kernel, launcher, or container runtime.
+- An Android app or background service is not a trusted execution environment.
+- Android UI confirmation alone is not a trusted approval path when the phone may be compromised.
+- The module-isolated profile does not claim protection against flaws in the coprocessor, firmware, secure boot, approval mechanism, or protocol.
+- EAW does not silently fall back to a weaker profile when a requested profile is unavailable.
 
-## Supported environment
-
-The initial implementation targets Linux with:
-
-- Rootless Podman.
-- A RAM-backed temporary directory for per-run IPC and transient files, where available.
-- A workload image identified by an immutable digest.
-- A workload adapter that implements the authenticated request protocol below.
-
-Other operating systems and container runtimes are out of scope until separately designed and tested.
-
-## Repository layout
+## Architecture
 
 ```text
-.
-├── README.md
-├── go.mod
-├── cmd/
-│   └── eaw/
-│       └── main.go             # CLI entry point
-├── internal/
-│   ├── auth/
-│   │   ├── keys.go             # Per-run key generation and signing
-│   │   ├── protocol.go         # Canonical request and response types
-│   │   └── verify.go           # Signature, expiry, and replay checks
-│   ├── container/
-│   │   ├── podman.go           # Rootless Podman lifecycle
-│   │   └── config.go           # Validated container settings
-│   ├── ipc/
-│   │   ├── client.go           # Launcher-side Unix socket client
-│   │   └── socket.go           # Socket creation and permissions
-│   ├── run/
-│   │   ├── lifecycle.go        # Start, supervise, stop, cleanup
-│   │   └── cleanup.go          # Idempotent run-scoped cleanup
-│   └── config/
-│       └── config.go           # CLI/config validation
-├── adapter/
-│   └── README.md               # Requirements for workload adapters
-├── examples/
-│   └── workload-config.yaml    # Example configuration; no secrets
-└── tests/
-    ├── integration/
-    └── security/
+                         Untrusted phone boundary
+┌────────────────────────────────────────────────────────────────┐
+│ Android EAW app                                                 │
+│                                                                │
+│  Home-screen launcher ── Run broker ── Transport ── Status UI  │
+│          │                    │                         │       │
+│          └──── workload selection and run lifecycle ────┘       │
+└──────────────────────────────────┬─────────────────────────────┘
+                                   │ untrusted messages
+                                   ▼
+                    ┌────────────────────────────┐
+                    │ Secure coprocessor         │
+                    │                            │
+                    │ Trusted approval path      │
+                    │ Policy + replay checks     │
+                    │ Per-run key + identity     │
+                    │ Protected workload runtime │
+                    │ Authenticated results      │
+                    └────────────────────────────┘
 ```
 
-## Run lifecycle
+The phone may relay, delay, reorder, drop, or alter messages. The module must validate requests and authenticate results without relying on the phone to enforce security policy.
 
-1. **Validate inputs.** Require an image digest, workload command, and explicit command allowlist. Reject unsafe or unsupported configuration.
-2. **Create run state.** Generate a unique run ID and a private temporary directory. Set restrictive directory and socket permissions.
-3. **Generate identity.** Create a fresh Ed25519 keypair for this run. Keep the private key in launcher memory for the run’s lifetime. Provide only the public key and run ID to the workload adapter.
-4. **Start the container.** Launch rootless Podman with the restrictions in [Container policy](#container-policy). Record the exact container ID returned for this run.
-5. **Wait for readiness.** Connect only to the run’s Unix socket. Apply a startup timeout; fail closed if the adapter does not become ready.
-6. **Authorize requests.** Use the protocol below for every command. Do not expose an unauthenticated command path.
-7. **Stop and clean up.** On completion, error, or handled termination, stop and remove only this run’s container and temporary directory. Cleanup must be safe to call more than once.
+## Profiles
 
-## Container policy
+### Android launcher
 
-The launcher must apply these defaults unless a documented workload requirement justifies a narrower exception:
+The app provides a user-facing entry point for workloads and runs. Its responsibilities are:
 
-- Rootless container execution.
-- No network namespace connectivity and no published host ports.
-- Read-only container root filesystem.
-- Non-root user inside the container.
+- List available workloads and their declared requirements.
+- Let the user select a profile and prepare a run request.
+- Display the profile’s security limitations before starting.
+- Relay messages between the user interface and the selected execution backend.
+- Track run state and show authenticated results only after verification.
+- Report failures clearly, including when a result cannot be verified.
+
+The app must not claim that a workload is secure merely because it was started from the EAW launcher.
+
+### Linux baseline
+
+The baseline runs a workload in rootless Podman. It is intended to reduce unnecessary access to the host, not to withstand a compromised host.
+
+The launcher should configure the container with:
+
+- No network namespace connectivity.
+- A read-only root filesystem.
+- A non-root user.
 - All Linux capabilities dropped.
 - Privilege escalation disabled.
-- Process, memory, and CPU limits set.
-- Seccomp policy enabled.
-- No host container-runtime socket mounted.
-- No host home directory, credentials, or unrelated host paths mounted.
-- Only the required IPC directory mounted, with the smallest necessary access.
-- Image referenced by digest, not a mutable tag alone.
+- An image reference pinned to an immutable digest.
+- Only explicitly approved, run-scoped resources.
 
-Configuration that weakens these defaults must be explicit and visible in the CLI output. The launcher must not silently enable networking, privileged mode, host PID namespace, or broad host mounts.
+The host remains part of the trusted computing base for this profile. A compromised host may inspect or alter the launcher, workload, inputs, outputs, or runtime state. Results from this profile are not independently trustworthy against a compromised host.
 
-## Authentication protocol
+### Module-isolated profile
 
-The protocol is challenge-response: the adapter creates a fresh nonce, and the launcher signs a canonical request containing that nonce. The adapter verifies the signature using the run’s public key.
+Module mode targets a **separate SIM-form-factor secure coprocessor**, not a conventional carrier eSIM. The coprocessor is the authority for authorization, execution, and result authentication.
 
-A request contains:
+It requires:
+
+- Secure boot and verified firmware.
+- A fresh, non-exportable signing key for every run.
+- Module-side enforcement of command policy and protocol checks.
+- A trusted approval path independent of the phone UI.
+- Results authenticated and bound to both the run identity and exact request.
+- No automatic fallback to Linux mode.
+
+If the module, approval path, or verification step is unavailable, the run must fail rather than continue with weaker protections.
+
+## Trusted approval
+
+In module mode, approval must not depend solely on Android’s display or input. A compromised phone could misrepresent the workload or command being approved.
+
+The independent approval path must let the user confirm the relevant workload identity and allowed command policy through a trusted mechanism outside the phone UI. The exact mechanism is a design dependency and must be specified before module mode can be considered implemented.
+
+## Authorization protocol
+
+An authorization request contains:
 
 ```text
 protocol_version
@@ -106,122 +127,142 @@ run_id
 nonce
 issued_at
 expires_at
+workload_id
 command
 arguments
 ```
 
-Requirements:
+The protocol must define a canonical encoding before signatures are generated or verified. The signature must cover every field that affects authorization, including the command and arguments.
 
-- Use Ed25519 through a maintained cryptographic library; do not implement cryptographic primitives.
-- Sign a single documented canonical encoding. Reject ambiguous encodings and unknown protocol versions.
-- Generate a fresh unpredictable nonce for each challenge.
-- Bind the signature to the run ID, nonce, time window, command, and arguments.
-- Reject invalid signatures, mismatched run IDs, expired requests, previously accepted nonces, unknown commands, and malformed or oversized messages.
-- Maintain replay state for the full lifetime of the run.
-- Do not log private keys, signed request payloads, or sensitive command arguments.
+The module must independently:
 
-The Unix socket is the only supported command channel. Socket permissions and kernel-reported peer credentials are additional access controls; they do not replace signature verification. The workload adapter must not accept commands through a separate unauthenticated socket, HTTP endpoint, or stdin path.
+1. Validate the protocol version and encoding.
+2. Confirm the request belongs to the active run and approved workload.
+3. Verify the signature and approved command policy.
+4. Check request freshness and expiry.
+5. Reject reused challenges or requests.
+6. Execute only after all checks pass.
+7. Bind the authenticated result to the run identity and request.
 
-## CLI specification
+The protocol specification must define challenge generation, expiry bounds, replay-state handling, canonicalization, and error behavior. Interrupted runs must not make old requests valid again.
 
-Initial command shape:
+### Key handling
 
-```text
-eaw run --image IMAGE@sha256:DIGEST -- COMMAND [ARG...]
-```
+- Private signing keys must never be given to workloads or placed in environment variables, command-line arguments, mounts, or logs.
+- In module mode, the module generates and retains the private key within its protected boundary.
+- The Android app may relay public protocol data but must not possess the module’s private key.
+- Any Linux-profile key handling must be documented as host-dependent and must not be represented as protected from a compromised host.
+- Run keys must be retired when a run closes. Run identities and per-run keys must not be reused.
 
-Proposed options:
+## Run lifecycle
 
-```text
---timeout DURATION       Startup and command timeout
---memory LIMIT           Container memory limit
---cpus NUMBER            Container CPU limit
---pids-limit NUMBER      Maximum process count
---workdir PATH           Container working directory
---allow-command NAME     Add a permitted workload command
---keep-on-failure        Preserve non-secret diagnostics only
---config PATH            Load validated non-secret configuration
-```
-
-The CLI must reject mutable image references unless an explicit development-only option is enabled. Secret material must never be accepted through CLI arguments or environment variables.
-
-## Configuration
-
-Configuration may define:
-
-- Image digest.
-- Workload command and arguments.
-- Resource limits.
-- Startup timeout.
-- Working directory.
-- Explicit command allowlist.
-
-Configuration must not contain private keys or secret tokens. Validate paths, sizes, durations, command names, and limits before starting a container. Print the effective non-secret configuration before launch.
-
-## Cleanup and failure handling
-
-Cleanup must:
-
-- Stop and remove only the container ID created for the current run.
-- Remove only the private temporary directory created for the current run.
-- Avoid wildcards and avoid deleting paths derived from workload-controlled input.
-- Run after normal completion, startup failure, command failure, timeout, and handled termination signals.
-- Be idempotent: repeated cleanup attempts must not affect unrelated containers or files.
-- Report cleanup failures without falsely claiming that cleanup succeeded.
-
-The launcher must fail closed if it cannot establish the private IPC directory, verify the container configuration, authenticate the adapter, or complete required cleanup.
-
-## Logging
-
-Log run ID, lifecycle events, container ID, timestamps, and non-sensitive error details. Redact key material and request contents. Logs must not claim that the host is protected from privileged users or that RAM-backed storage guarantees secret confidentiality.
-
-## Testing requirements
-
-### Unit tests
-
-- Keypair creation and signature verification.
-- Canonical request encoding.
-- Rejection of invalid, expired, malformed, and wrong-run requests.
-- Replay detection.
-- Command allowlist enforcement.
-- Cleanup idempotence and path validation.
-
-### Integration tests
-
-- Start and stop a rootless container using a pinned test image.
-- Confirm readiness timeout and startup-failure cleanup.
-- Confirm authorized requests succeed.
-- Confirm a different key, old run ID, or repeated nonce is rejected.
-- Confirm the workload has no network connectivity and cannot access the host runtime socket.
-- Confirm the launcher removes only resources created for the test run.
-
-### Security tests
-
-- Verify secrets do not appear in process arguments, environment, container mounts, or logs.
-- Verify the socket has restrictive permissions.
-- Verify invalid configuration cannot enable privileged execution or broad host mounts.
-- Verify forced termination does not cause broad or unsafe cleanup.
-
-## Build and usage
-
-The initial release should provide:
+A run should follow an explicit lifecycle:
 
 ```text
-eaw --version
-eaw run --help
-eaw run --image IMAGE@sha256:DIGEST -- COMMAND [ARG...]
+created → awaiting approval → authorized → running → completed/failed → cleaned up
 ```
 
-Builds and tests should run without requiring a privileged container daemon. Integration tests may require rootless Podman and must clearly report when the environment cannot run them.
+Cleanup must be idempotent and limited to resources owned by the current run. It must safely handle:
 
-## Acceptance criteria
+- Partial setup failures.
+- App process termination.
+- Device restart or power loss.
+- Abandoned or expired authorization state.
+- Container or module shutdown failures.
+- Stale run-scoped resources.
 
-A release is ready when:
+Do not use broad cleanup operations that may affect unrelated runs or user data. If ownership cannot be established, fail safely and report the issue rather than deleting uncertain resources.
 
-- A run gets a unique identity and a previous run’s credentials cannot authorize it.
-- The private signing key is never passed to the container.
-- All workload commands require valid, fresh authorization.
-- No network listener or runtime socket is exposed to the workload.
-- The default container policy is enforced and tested.
-- Cleanup is run-scoped, idempotent, and tested for normal and failure paths.
-- Documentation clearly states the host trust boundary and does not promise protection against host-level compromise.
+## CLI and Linux interface
+
+The Linux baseline’s intended command shape is:
+
+```text
+eaw run --profile [linux|module] --image IMAGE@sha256:DIGEST -- COMMAND [ARG...]
+```
+
+The Android app may expose equivalent controls in its UI. Whether the CLI is shipped as a separate Linux tool or integrated with the Android broker is an implementation decision; the security properties must remain the same.
+
+The interface should:
+
+- Require an explicit profile.
+- Require immutable image digests for container runs.
+- Validate configuration before creating resources.
+- Fail when the requested profile is unavailable.
+- Avoid logging secrets or private key material.
+- Return a failure state if setup, authorization, execution, result verification, or cleanup fails.
+
+## Network and transport
+
+EAW does not open network listeners. Offline operation must not depend on a remote signing service.
+
+The phone-to-module transport is not trusted. Every message received by the module must be validated as untrusted input. In module mode, transport is only a delivery mechanism; it must not become an authorization authority.
+
+The transport and protocol should account for dropped, delayed, reordered, repeated, and altered messages.
+
+## Threat model
+
+### Linux baseline
+
+**Provides:** restrictive container configuration intended to reduce access by ordinary host processes.
+
+**Does not provide:** protection from a compromised phone, host administrator, kernel, Podman runtime, or launcher. The host may observe or alter execution and results.
+
+### Module-isolated profile
+
+**Intended to provide:** authorization and execution decisions outside the phone’s trust boundary; detection of invalid, stale, repeated, or policy-violating requests; detection of altered or mismatched results through result authentication.
+
+**Depends on:** correct coprocessor hardware, secure boot, verified firmware, trusted approval, key lifecycle, protocol implementation, result verification, and recovery behavior.
+
+These are design goals and assumptions, not claims that the planned profile already meets them.
+
+## Failure behavior
+
+EAW must fail closed when:
+
+- Configuration is missing, invalid, or inconsistent.
+- A container image is not pinned to an immutable digest.
+- Authentication, freshness, replay, or policy checks fail.
+- Required module hardware or verified firmware is unavailable.
+- Independent approval is missing or cannot be trusted.
+- A result cannot be authenticated or bound to its request.
+- Cleanup cannot safely identify resources belonging to the current run.
+
+A failure must not skip authorization, accept an unverifiable result, broaden cleanup, or silently switch profiles.
+
+## Repository layout
+
+```text
+cmd/eaw/              Linux CLI entry point and command handling
+android/              Android launcher, broker UI, and app integration
+internal/auth/        Protocol encoding, verification, and key interfaces
+internal/container/   Rootless Podman setup and execution
+internal/ipc/         Local IPC and transport abstractions
+internal/run/         Run lifecycle, identity, and cleanup
+internal/config/      Configuration parsing and validation
+adapter/              Execution adapter interfaces and requirements
+module/               Coprocessor requirements, protocol, and threat model
+```
+
+Keep module requirements separate from unimplemented hardware integration. A simulator can support development, but must be clearly identified as a simulator and must not be treated as a security boundary.
+
+## Development plan
+
+1. **Specify the protocol:** Define canonical encoding, signature coverage, challenge lifecycle, replay handling, result binding, and failure semantics.
+2. **Prototype the Android experience:** Build the home-screen launcher and broker flow against a simulator. Label the simulation clearly.
+3. **Implement the Linux baseline:** Use rootless Podman and test the requested container restrictions. Document host-compromise limitations in the app and documentation.
+4. **Specify the module interface:** Define secure boot evidence, trusted approval interaction, module policy, key lifecycle, transport behavior, and interruption recovery.
+5. **Integrate actual hardware:** Implement module mode only against the real coprocessor and its documented security properties.
+6. **Test hostile transport behavior:** Verify rejection of altered, stale, replayed, mismatched, and policy-violating requests.
+7. **Review and validate:** Test cleanup and failure paths; obtain independent security review before making production claims.
+
+## Security claims
+
+Use precise language:
+
+- **Linux baseline:** “Rootless container isolation with host-dependent security.”
+- **Module profile before hardware validation:** “Planned hardware-isolated design.”
+- **Module profile after validation:** Make claims only about protections demonstrated by the specific hardware, firmware, approval path, and reviewed implementation.
+
+Do not call the Android app itself a trusted execution environment or imply that module mode is available before it is implemented and tested.
+
